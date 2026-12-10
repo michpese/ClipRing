@@ -48,12 +48,14 @@ public sealed class ReplayService : ObservableObject, IDisposable
     private DateTime _gameGoneSinceUtc = DateTime.MinValue;
     private volatile bool _disposed;
 
-    // Watchdog: ffmpeg running but no data. After repeated failures with audio, record without it.
+    // Watchdog: ffmpeg running but no data. Temporarily probe without audio to distinguish audio vs. video stalls.
     private static readonly TimeSpan NoDataTimeout = TimeSpan.FromSeconds(20);
-    private ReplayRecorder? _watchdogFiredFor;
-    private int _noDataWithAudio;
-    private bool _audioFallback;
+    private readonly AudioFallbackPolicy _audioFallback = new();
+    private ReplayRecorder? _faultedRecorder;
     private ReplayRecorder? _slowEncoderWarnedFor;
+
+    private bool TryClaimFault(ReplayRecorder recorder)
+        => !ReferenceEquals(Interlocked.Exchange(ref _faultedRecorder, recorder), recorder);
 
     // Monitor mode the running recording was built for, and a changed mode seen once (confirmed on the next check).
     private MonitorInfo? _recordingMonitor;
@@ -430,7 +432,10 @@ public sealed class ReplayService : ObservableObject, IDisposable
         Notify?.Invoke(Loc.T("Notify_ModeChangedTitle"),
                        Loc.F("Notify_ModeChanged", after.Width, after.Height, after.RefreshHz, Settings.Fps));
         if (_recorder is not null || State is ReplayState.Running or ReplayState.Starting or ReplayState.Error)
+        {
+            ResetAudioFallback();
             ScheduleRestart("Monitormodus", TimeSpan.FromMilliseconds(300), reprobe: false);
+        }
     }
 
     private bool _applyingModeProfile;
@@ -675,12 +680,14 @@ public sealed class ReplayService : ObservableObject, IDisposable
             if (Ffmpeg is null) return;
             if (_userPaused)
             {
+                ResetAudioFallback();
                 State = ReplayState.Paused;
                 SetStatus(() => Loc.T("Status_PausedHint"));
                 return;
             }
             if (Settings.OnlyWhenGameRunning && !_games.IsGameRunning)
             {
+                ResetAudioFallback();
                 State = ReplayState.WaitingForGame;
                 SetStatus(() => Loc.T("Status_WaitingForGame"));
                 return;
@@ -706,8 +713,13 @@ public sealed class ReplayService : ObservableObject, IDisposable
             }
             ScheduleSettingsSave();
 
-            bool withAudio = (Settings.CaptureSystemAudio || Settings.CaptureMicrophone) && !_audioFallback;
-            if (_audioFallback) Log.Warn("Starte ohne Tonspur (Ausweichbetrieb nach Startproblemen mit Ton)");
+            var fallbackState = _audioFallback.State;
+            bool wantsAudio = Settings.CaptureSystemAudio || Settings.CaptureMicrophone;
+            bool withAudio = wantsAudio && fallbackState is not (AudioFallbackState.ProbingWithoutAudio or AudioFallbackState.ConfirmedWithoutAudio);
+            if (wantsAudio && fallbackState == AudioFallbackState.ProbingWithoutAudio)
+                Log.Warn("Starte testweise ohne Tonspur (Diagnose nach Startproblemen mit Ton)");
+            else if (wantsAudio && fallbackState == AudioFallbackState.ConfirmedWithoutAudio)
+                Log.Warn("Starte ohne Tonspur (Ausweichbetrieb nach Startproblemen mit Ton)");
             double? audioStart = null;
             if (withAudio)
             {
@@ -785,10 +797,15 @@ public sealed class ReplayService : ObservableObject, IDisposable
 
     private void OnRecorderRunning(ReplayRecorder recorder)
     {
-        if (!ReferenceEquals(recorder, _recorder)) return;
-        if (_pipelineHasAudio) _noDataWithAudio = 0;
+        if (!ReferenceEquals(recorder, _recorder) || ReferenceEquals(Volatile.Read(ref _faultedRecorder), recorder) || _disposed) return;
+        if (_audioFallback.OnRunning(_pipelineHasAudio))
+        {
+            Log.Info("Aufnahme liefert wieder Bilder – Tonspur wird erneut versucht");
+            ScheduleRestart("Tonspur prüfen", TimeSpan.FromMilliseconds(100), reprobe: false);
+            return;
+        }
+        bool fallback = !_pipelineHasAudio && _audioFallback.IsConfirmedWithoutAudio;
         State = ReplayState.Running;
-        bool fallback = _audioFallback;
         SetStatus(() => fallback
             ? Loc.T("Status_RunningWithoutAudio")
             : Loc.F("Status_Running", HotkeyBinding.DisplayText(Settings.HotkeySave), FormatDuration(Settings.BufferSeconds)));
@@ -799,18 +816,52 @@ public sealed class ReplayService : ObservableObject, IDisposable
     private void CheckRecorderWatchdog()
     {
         var recorder = _recorder;
-        if (recorder is null || recorder.HasProducedData || ReferenceEquals(recorder, _watchdogFiredFor)) return;
+        if (recorder is null || recorder.HasProducedData || ReferenceEquals(Volatile.Read(ref _faultedRecorder), recorder)) return;
         if (recorder.StartedUtc == default || DateTime.UtcNow - recorder.StartedUtc < NoDataTimeout) return;
+        if (!TryClaimFault(recorder)) return;
 
-        _watchdogFiredFor = recorder;
         Log.Warn($"Keine Daten von FFmpeg nach {NoDataTimeout.TotalSeconds:0} s. {recorder.DiagnosticSummary()}");
-        if (_pipelineHasAudio && ++_noDataWithAudio >= 2 && !_audioFallback)
+        switch (_audioFallback.OnNoDataTimeout(_pipelineHasAudio))
         {
-            _audioFallback = true;
-            Log.Warn("Zweimal keine Daten mit Tonspur: nächster Versuch ohne Ton, um die Ursache einzugrenzen");
-            Notify?.Invoke(Loc.T("Notify_NoAudioTitle"), Loc.T("Status_RunningWithoutAudio"));
+            case AudioFallbackDecision.EnterAudioProbe:
+                Log.Warn("Zweimal keine Daten mit Tonspur: nächster Versuch testweise ohne Ton, um die Ursache einzugrenzen");
+                break;
+            case AudioFallbackDecision.ExoneratedAudio:
+                Log.Warn("Auch ohne Tonspur keine Daten: Ursache ist nicht der Ton, nächster Versuch wieder mit Ton");
+                break;
+            case AudioFallbackDecision.ConfirmWithoutAudio:
+                Log.Warn("Tonspur liefert trotz laufendem Bild keine Daten: Aufnahme läuft vorerst ohne Ton");
+                Notify?.Invoke(Loc.T("Notify_NoAudioTitle"), Loc.T("Status_RunningWithoutAudio"));
+                break;
         }
-        OnRecorderFaulted(recorder, Loc.F("Err_NoData", NoDataTimeout.TotalSeconds));
+        OnRecorderFaulted(recorder, Loc.F("Err_NoData", NoDataTimeout.TotalSeconds), fromWatchdog: true);
+        StopFaultedRecorderAsync(recorder);
+    }
+
+    private void StopFaultedRecorderAsync(ReplayRecorder recorder)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _life.WaitAsync(_disposeCts.Token).ConfigureAwait(false);
+                try
+                {
+                    if (!_disposed && ReferenceEquals(_recorder, recorder)) StopRecorder();
+                }
+                finally
+                {
+                    _life.Release();
+                }
+            }
+            catch (OperationCanceledException) when (_disposed)
+            {
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("Fehlerhafte Aufnahme konnte nicht beendet werden: " + ex.Message);
+            }
+        });
     }
 
     private DateTime _lowFpsSinceUtc = DateTime.MinValue;
@@ -852,15 +903,13 @@ public sealed class ReplayService : ObservableObject, IDisposable
 
     private void ResetAudioFallback()
     {
-        _noDataWithAudio = 0;
-        if (!_audioFallback) return;
-        _audioFallback = false;
-        Log.Info("Tonspur wird wieder versucht");
+        if (_audioFallback.Reset()) Log.Info("Tonspur wird wieder versucht");
     }
 
-    private void OnRecorderFaulted(ReplayRecorder recorder, string message)
+    private void OnRecorderFaulted(ReplayRecorder recorder, string message, bool fromWatchdog = false)
     {
         if (!ReferenceEquals(recorder, _recorder) || _disposed) return;
+        if (!fromWatchdog && !TryClaimFault(recorder)) return;
 
         var ranFor = DateTime.UtcNow - recorder.StartedUtc;
         if (_recordingWindow != 0 && !recorder.HasProducedData)
@@ -874,8 +923,12 @@ public sealed class ReplayService : ObservableObject, IDisposable
 
         bool early = !recorder.HasProducedData || ranFor < TimeSpan.FromSeconds(10);
         if (early && _pipeline?.FromCache == true) PipelineSelector.InvalidateCache(Settings);
-        if (!recorder.HasProducedData && !ReferenceEquals(recorder, _watchdogFiredFor))
+        if (!recorder.HasProducedData && !fromWatchdog)
+        {
             Log.Warn("Diagnose: " + recorder.DiagnosticSummary());
+            if (_audioFallback.OnEarlyFault(_pipelineHasAudio))
+                Log.Info("Tonspur wird beim nächsten Versuch wieder versucht");
+        }
 
         var delay = TimeSpan.FromSeconds(Math.Min(30, Math.Pow(2, Math.Min(_failures, 5))));
         Log.Warn($"Aufnahme abgebrochen ({message}), neuer Versuch in {delay.TotalSeconds:0}s");
@@ -914,6 +967,7 @@ public sealed class ReplayService : ObservableObject, IDisposable
     public void TogglePause()
     {
         _userPaused = !_userPaused;
+        if (!_userPaused) ResetAudioFallback();
         OnPropertyChanged(nameof(IsPaused));
         Notify?.Invoke(Loc.T(_userPaused ? "Notify_PausedTitle" : "Notify_ResumedTitle"),
                        Loc.T(_userPaused ? "Notify_Paused" : "Notify_Resumed"));
@@ -1047,6 +1101,7 @@ public sealed class ReplayService : ObservableObject, IDisposable
             if (name == nameof(AppSettings.Codec) && Settings.Encoder != EncoderBackend.Auto &&
                 !Capabilities.Usable(Settings.Encoder, Settings.Codec))
                 Settings.Encoder = EncoderBackend.Auto;
+            ResetAudioFallback();
             ScheduleRestart(name, RestartDebounce, reprobe: false);
             return;
         }
@@ -1082,17 +1137,21 @@ public sealed class ReplayService : ObservableObject, IDisposable
             case nameof(AppSettings.MicrophoneDeviceId):
                 _ = Task.Run(ApplyAudioConfig);
                 NotifyEstimates();
-                bool wasFallback = _audioFallback;
+                bool wasFallback = _audioFallback.SkipAudio;
                 ResetAudioFallback();
                 // Only the presence of an audio track (or the number of tracks) needs a new ffmpeg process.
                 bool wantsAudio = Settings.CaptureSystemAudio || Settings.CaptureMicrophone;
                 bool separate = PipelineBuilder.SeparateAudioTracks(Settings);
-                if (_recorder is not null && (wantsAudio != _pipelineHasAudio || separate != _pipelineSeparateAudio || wasFallback))
+                if ((_recorder is not null || State == ReplayState.Error) &&
+                    (wantsAudio != _pipelineHasAudio || separate != _pipelineSeparateAudio || wasFallback))
                     ScheduleRestart(name, RestartDebounce, reprobe: false);
                 break;
             case nameof(AppSettings.SeparateAudioTracks):
                 NotifyEstimates();
-                if (_recorder is not null && PipelineBuilder.SeparateAudioTracks(Settings) != _pipelineSeparateAudio)
+                bool wasFallbackSep = _audioFallback.SkipAudio;
+                ResetAudioFallback();
+                if ((_recorder is not null || State == ReplayState.Error) &&
+                    (PipelineBuilder.SeparateAudioTracks(Settings) != _pipelineSeparateAudio || wasFallbackSep))
                     ScheduleRestart(name, RestartDebounce, reprobe: false);
                 break;
             case nameof(AppSettings.OnlyWhenGameRunning):

@@ -62,4 +62,18 @@ public static class AudioDevices
             return "";
         }
     }
+
+    public static bool IsActive(MMDeviceEnumerator enumerator, string id)
+    {
+        if (string.IsNullOrEmpty(id)) return false;
+        try
+        {
+            using var device = enumerator.GetDevice(id);
+            return device.State == DeviceState.Active;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 }

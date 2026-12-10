@@ -143,7 +143,7 @@ public sealed class AudioEngine : IDisposable
     private sealed class DeviceNotifications(Action changed) : IMMNotificationClient
     {
         public void OnDeviceStateChanged(string deviceId, DeviceState newState) => changed();
-        public void OnDeviceAdded(string pwstrDeviceId) { }
+        public void OnDeviceAdded(string pwstrDeviceId) => changed();
         public void OnDeviceRemoved(string deviceId) => changed();
         public void OnDefaultDeviceChanged(DataFlow flow, Role role, string defaultDeviceId) => changed();
         public void OnPropertyValueChanged(string pwstrDeviceId, PropertyKey key) { }
@@ -182,10 +182,14 @@ public sealed class AudioEngine : IDisposable
                 sysId = _systemId; micId = _micId;
             }
 
+            string sysDefaultSeen = Volatile.Read(ref _systemDefaultSeen);
+            string micDefaultSeen = Volatile.Read(ref _micDefaultSeen);
             CaptureSource? newSystem = BuildSource(enumerator, DataFlow.Render, sysEnabled, sysId, _system, force,
-                                                   ref _systemDefaultSeen);
+                                                   ref sysDefaultSeen);
             CaptureSource? newMic = BuildSource(enumerator, DataFlow.Capture, micEnabled, micId, _mic, force,
-                                                ref _micDefaultSeen);
+                                                ref micDefaultSeen);
+            Volatile.Write(ref _systemDefaultSeen, sysDefaultSeen);
+            Volatile.Write(ref _micDefaultSeen, micDefaultSeen);
 
             lock (_sourceGate)
             {
@@ -206,7 +210,8 @@ public sealed class AudioEngine : IDisposable
     {
         if (!enabled) return null;
 
-        string resolvedId = string.IsNullOrEmpty(wantedId) ? AudioDevices.DefaultId(enumerator, flow) : wantedId;
+        bool useDefault = string.IsNullOrEmpty(wantedId) || !AudioDevices.IsActive(enumerator, wantedId);
+        string resolvedId = useDefault ? AudioDevices.DefaultId(enumerator, flow) : wantedId;
         if (string.IsNullOrEmpty(wantedId)) defaultSeen = resolvedId;
 
         if (!force && current is not null && !current.IsStopped && current.DeviceId == resolvedId)
@@ -226,39 +231,60 @@ public sealed class AudioEngine : IDisposable
         }
     }
 
-    /// <summary>Follows default-device switches (e.g. headset plugged in) and recovers lost devices.</summary>
+    internal static bool NeedsSourceRebuild(bool enabled, string wantedId, string? currentDeviceId, bool currentStopped,
+                                            string defaultSeen, Func<string> getDefaultId, Func<string, bool> isActive)
+    {
+        if (!enabled) return false;
+        if (currentDeviceId is null || currentStopped) return true;
+        if (string.IsNullOrEmpty(wantedId)) return getDefaultId() != defaultSeen;
+        if (currentDeviceId != wantedId) return isActive(wantedId);
+        return false;
+    }
+
+    /// <summary>Follows default-device switches (e.g. headset plugged in) and recovers lost or reconnected devices.</summary>
     private void WatchDevices()
     {
         if (!_running) return;
+        MMDeviceEnumerator? enumerator = null;
         try
         {
-            bool needRebuild = false;
-            bool sysEnabled, micEnabled;
+            MMDeviceEnumerator Enumerator() => enumerator ??= new MMDeviceEnumerator();
+
+            bool sysEnabled, micEnabled, sysStopped, micStopped;
             string sysId, micId;
+            string? currentSysId, currentMicId;
             lock (_sourceGate)
             {
                 sysEnabled = _systemEnabled;
                 sysId = _systemId;
+                currentSysId = _system?.DeviceId;
+                sysStopped = _system?.IsStopped ?? true;
+
                 micEnabled = _micEnabled;
                 micId = _micId;
-                if (sysEnabled && (_system is null || _system.IsStopped)) needRebuild = true;
-                if (micEnabled && (_mic is null || _mic.IsStopped)) needRebuild = true;
+                currentMicId = _mic?.DeviceId;
+                micStopped = _mic?.IsStopped ?? true;
             }
-            if (!needRebuild && ((sysEnabled && string.IsNullOrEmpty(sysId)) || (micEnabled && string.IsNullOrEmpty(micId))))
-            {
-                using var enumerator = new MMDeviceEnumerator();
-                if (sysEnabled && string.IsNullOrEmpty(sysId) &&
-                    AudioDevices.DefaultId(enumerator, DataFlow.Render) != Volatile.Read(ref _systemDefaultSeen))
-                    needRebuild = true;
-                if (micEnabled && string.IsNullOrEmpty(micId) &&
-                    AudioDevices.DefaultId(enumerator, DataFlow.Capture) != Volatile.Read(ref _micDefaultSeen))
-                    needRebuild = true;
-            }
+            string sysDefaultSeen = Volatile.Read(ref _systemDefaultSeen);
+            string micDefaultSeen = Volatile.Read(ref _micDefaultSeen);
+
+            bool needRebuild =
+                NeedsSourceRebuild(sysEnabled, sysId, currentSysId, sysStopped, sysDefaultSeen,
+                                   () => AudioDevices.DefaultId(Enumerator(), DataFlow.Render),
+                                   id => AudioDevices.IsActive(Enumerator(), id)) ||
+                NeedsSourceRebuild(micEnabled, micId, currentMicId, micStopped, micDefaultSeen,
+                                   () => AudioDevices.DefaultId(Enumerator(), DataFlow.Capture),
+                                   id => AudioDevices.IsActive(Enumerator(), id));
+
             if (needRebuild) Rebuild(force: false);
         }
         catch (Exception ex)
         {
             Log.Warn("Geräteüberwachung: " + ex.Message);
+        }
+        finally
+        {
+            enumerator?.Dispose();
         }
     }
 
